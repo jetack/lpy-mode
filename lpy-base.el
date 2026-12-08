@@ -106,6 +106,38 @@
   "Goto start of last sexp of SYNTAX."
   (-some-> syntax lpy--syntax->last-sexp-start goto-char))
 
+;;;; Context Sensitive
+
+(defconst lpy--bracket-string-rx
+  (rx "#["
+      (0+ not-newline)
+      "["
+      (group (1+ (not (any "]"))))
+      "]"
+      (0+ not-newline)
+      "]")
+  "Regex identifying Lpy's bracket string literals.")
+
+(defun lpy-syntax-propertize-function (start end)
+  "Implements context sensitive syntax highlighting beyond `font-lock-keywords'.
+
+In particular this implements bracket string literals.
+START and END are the limits with which to search for bracket strings passed
+and determined by `font-lock-mode' internals when making an edit to a buffer."
+  (save-excursion
+    (goto-char start)
+
+    ;; Go to the start of the #[[ block
+    (when (lpy--goto-inner-char (syntax-ppss))
+      (ignore-errors (backward-char 2)))
+
+    (while (re-search-forward lpy--bracket-string-rx end 'noerror)
+      (let ((a (match-beginning 1))
+            (b (match-end 1))
+            (string-fence (string-to-syntax "|")))
+        (put-text-property (1- a) a 'syntax-table string-fence)
+        (put-text-property b (1+ b) 'syntax-table string-fence)))))
+
 ;;; Form Captures
 
 (defun lpy--current-form-bounds ()

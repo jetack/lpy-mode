@@ -36,7 +36,6 @@
 (require 'lpy-font-lock)
 
 (declare-function xterm-color-filter "xterm-color")
-(declare-function lpy-syntax-propertize-function "lpy-mode")
 
 ;;; Configuration
 ;;;; Configured

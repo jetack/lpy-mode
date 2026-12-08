@@ -370,15 +370,13 @@ The stubbed send records each message and answers it with a canned response."
   `(let ((sent nil))
      (cl-letf (((symbol-function 'lpy-nrepl-connected-p) (lambda () t))
                ((symbol-function 'lpy-nrepl--send)
-                (lambda (msg &optional callback)
+                (lambda (msg &optional callback _source)
                   (push msg sent)
                   (when callback
                     (funcall callback '((items . []) (docs . "d")
                                         (expansion . "x"))))))
                ((symbol-function 'lpy-nrepl--display-macroexpand-result)
-                #'ignore)
-               ((symbol-function 'lpy--current-form-string)
-                (lambda () "(foo bar)")))
+                #'ignore))
        (with-temp-buffer
          (insert "(foo bar)")
          (goto-char (+ (point-min) 2))
@@ -2466,7 +2464,7 @@ SEND-FN is called with the sent string."
   (lpy-nrepl-test--with-send-stub #'ignore
     (let ((a (lpy-nrepl--send '((op . "complete")) #'ignore)))
       (cl-letf (((symbol-function 'lpy-nrepl--log)
-                 (lambda (direction _text)
+                 (lambda (direction _text &rest _)
                    (when (equal direction "input") (error "Log broken")))))
         (should-error (lpy-nrepl--send '((op . "complete") (code . "x"))
                                        #'ignore))
@@ -2560,6 +2558,196 @@ fake processes; the server is current but already dead, as in its sentinel."
     (should (string-match-p "connection lost" log))
     (should (string-match-p (regexp-quote lpy-nrepl--reconnect-hint) log))
     (should-not (string-match-p "start a new one" log))))
+
+;;; Input entry alignment in the log
+
+(defun lpy-nrepl-test--space-width (spec)
+  "Return the width in columns of SPEC, a `(space :width (N . width))'.
+Only the face-relative unit is accepted: a bare number counts the
+frame's default font width and misaligns a text-scaled log.  This
+deliberately pins the (N . width) form, since batch Emacs cannot measure
+pixels; another form that also scales with the face would need this
+helper updated."
+  (let ((width (plist-get (cdr spec) :width)))
+    (should (eq (car spec) 'space))
+    (should (and (consp width) (numberp (car width)) (eq (cdr width) 'width)))
+    (car width)))
+
+(defun lpy-nrepl-test--rendered-column (&optional token)
+  "Return the screen column the current line's first non-blank renders at.
+With TOKEN, the column of TOKEN's first occurrence on the line instead.
+Lays the line out as the display engine does, from overlay and text
+properties alike: a `line-prefix' space, `display' spaces replacing the
+text they cover, tabs to the buffer's tab stops, other characters at
+their `char-width'."
+  (let* ((bol (line-beginning-position))
+         (target (save-excursion
+                   (goto-char bol)
+                   (if token
+                       (progn (search-forward token (line-end-position))
+                              (match-beginning 0))
+                     (skip-chars-forward " \t" (line-end-position))
+                     (point))))
+         (prefix (get-char-property bol 'line-prefix))
+         (col (if prefix (lpy-nrepl-test--space-width prefix) 0))
+         (pos bol))
+    (while (< pos target)
+      (let ((display (get-char-property pos 'display)))
+        (if display
+            (let ((run-end (next-single-char-property-change pos 'display)))
+              ;; A display space never covers the character measured.
+              (should (<= run-end target))
+              (setq col (+ col (lpy-nrepl-test--space-width display))
+                    pos run-end))
+          (setq col (if (eq (char-after pos) ?\t)
+                        (* (1+ (/ col tab-width)) tab-width)
+                      (+ col (char-width (char-after pos))))
+                pos (1+ pos)))))
+    col))
+
+(cl-defun lpy-nrepl-test--log-eval (source from &key value source-tab-width
+                                           token command)
+  "Send SOURCE's form at the first FROM in it, then log VALUE if any.
+COMMAND, run in the source buffer with point just inside FROM, sends it;
+the default evaluates from FROM to the end.  SOURCE-TAB-WIDTH, if
+non-nil, is the source buffer's own `tab-width'.  Return the log's lines
+as (TEXT . COLUMN): TEXT without properties and the screen column its
+first non-blank character, or TOKEN, renders at (nil on a line without
+TOKEN)."
+  (lpy-nrepl-test--with-send-stub #'ignore
+    (with-temp-buffer
+      (when source-tab-width
+        (setq-local tab-width source-tab-width))
+      (insert source)
+      (goto-char (point-min))
+      (search-forward from)
+      (let ((start (match-beginning 0)))
+        (goto-char (1+ start))
+        (if command
+            (funcall command)
+          (lpy-nrepl--eval-code (buffer-substring-no-properties start (point-max))
+                                start))))
+    (when value
+      (lpy-nrepl--log "value" value))
+    (with-current-buffer lpy-nrepl--repl-buffer-name
+      (goto-char (point-min))
+      (let (lines)
+        (while (not (eobp))
+          (push (cons (buffer-substring-no-properties (point) (line-end-position))
+                      (and (or (null token)
+                               (save-excursion
+                                 (search-forward token (line-end-position) t)))
+                           (lpy-nrepl-test--rendered-column token)))
+                lines)
+          (forward-line 1))
+        (nreverse lines)))))
+
+(ert-deftest lpy-nrepl-test-log-input-keeps-form-shape ()
+  ;; Defect: continuation lines of a multi-line input were shown at their
+  ;; source column, without the prompt's width, so the form lost its shape.
+  ;; The shift must be display only (copying the log gives the code sent),
+  ;; and must not reach the multi-line value logged after it.
+  (let* ((source (concat "(class Grid []\n"
+                         "  (def __repr__ [self]\n"
+                         "    (return (.join \"\\n\" [\"a\"\n"
+                         "                        \"b\"]))))"))
+         (lines (lpy-nrepl-test--log-eval
+                 source "(class" :value "array([[0, 1],\n       [2, 3]])")))
+    (should (equal (mapcar #'cdr lines) '(0 8 10 30 0 7)))
+    (should (equal (mapconcat #'car (seq-take lines 4) "\n")
+                   (concat "repl> " source)))
+    (should (equal (mapcar #'car (seq-drop lines 4))
+                   '("array([[0, 1]," "       [2, 3]])")))))
+
+(ert-deftest lpy-nrepl-test-log-input-nested-sexp-shifts-left ()
+  ;; A sexp evaluated from column 10, right of the prompt's end: its
+  ;; continuation line moves left, under the first line's "1".
+  (let ((lines (lpy-nrepl-test--log-eval
+                (concat "(defn f []\n"
+                        "  (setv x (foo 1\n"
+                        "               2)))")
+                "(foo")))
+    (should (equal lines '(("repl> (foo 1" . 0)
+                           ("               2)))" . 11))))))
+
+(ert-deftest lpy-nrepl-test-log-input-left-shift-keeps-relative-shape ()
+  ;; Defect: a sexp from column 12 shifts its lines 6 left, past both
+  ;; continuation lines (indented 2 and 4); clamping each at 0 stacks
+  ;; them in one column.  The shift stops at the least indented one.
+  (let ((lines (lpy-nrepl-test--log-eval
+                "(defn f [x] (when x\n  (a)\n    (b)))" "(when")))
+    (should (equal (mapcar #'cdr lines) '(0 0 2)))))
+
+(ert-deftest lpy-nrepl-test-log-input-string-lines-do-not-limit-shift ()
+  ;; Defect: a flush-left line inside a multi-line string limited the
+  ;; left shift to 0, so "x" stayed at its source column 21 instead of
+  ;; under the string's start (6 + 9).  A bracket string is a string too.
+  (dolist (str '("\"a\nb {}\"" "#[[a\nb {}]]"))
+    (let ((lines (lpy-nrepl-test--log-eval
+                  (concat "(defn f []\n  (setv msg (.format " str "\n"
+                          "                     x)))")
+                  "(.format")))
+      (should (equal (mapcar #'cdr lines) '(0 0 15))))))
+
+(ert-deftest lpy-nrepl-test-log-input-tabs-use-source-tab-width ()
+  ;; Defect: tabs measured with the log's tab width (8), not the source
+  ;; buffer's (4) the user saw the form in.  There "(do" is at column 4
+  ;; and "(foo" at 8, four columns right of it, so 6 + 4 in the log.
+  (let* ((tab-width 8)
+         (lines (lpy-nrepl-test--log-eval "\t(do\n\t\t(foo))" "(do"
+                                          :source-tab-width 4)))
+    (should (equal lines '(("repl> (do" . 0) ("\t\t(foo))" . 10))))))
+
+(ert-deftest lpy-nrepl-test-log-input-inner-tabs-keep-source-stops ()
+  ;; Defect: a tab after a line's first token stopped at the log's tab
+  ;; stops (8) from its shifted column, not the source's (4), so tokens
+  ;; the source lines up drift apart.  Every X is at source column 4, so
+  ;; at 6 + 4 in the log, on the first line as on the others.
+  (let* ((tab-width 8)
+         (lines (lpy-nrepl-test--log-eval "(d\tX\n  a\tX\n  \tX)" "(d"
+                                          :source-tab-width 4 :token "X")))
+    (should (equal (mapcar #'cdr lines) '(10 10 10)))))
+
+(ert-deftest lpy-nrepl-test-log-input-copies-without-layout ()
+  ;; Defect: the layout as text properties is copied with the text (none
+  ;; of them is in `yank-excluded-properties'), so code yanked from the
+  ;; log into a source buffer shows the log's fake indentation.  The
+  ;; layout must also go with its text when the log is trimmed.
+  (lpy-nrepl-test--with-send-stub #'ignore
+    (with-temp-buffer
+      (insert "(do\n  (a\tb))")
+      (lpy-nrepl--eval-code (buffer-string) (point-min)))
+    (with-current-buffer lpy-nrepl--repl-buffer-name
+      (goto-char (point-min))
+      (forward-line 1)
+      (should (= (lpy-nrepl-test--rendered-column) 8))
+      (let ((copied (buffer-substring (point-min) (point-max))))
+        (dolist (prop '(display line-prefix wrap-prefix))
+          (should-not (text-property-not-all 0 (length copied) prop nil
+                                             copied))))
+      (let ((inhibit-read-only t))
+        (delete-region (point-min) (point-max)))
+      (should-not (overlays-in (point-min) (point-max))))))
+
+(ert-deftest lpy-nrepl-test-log-macroexpand-input-keeps-form-shape ()
+  ;; Defect: a macroexpanded form was logged with no source layout, as if
+  ;; it started at column 0, so a form at column 6 moved 6 too far right.
+  (let ((lines (lpy-nrepl-test--log-eval
+                (concat "(setv (foo 1\n"
+                        "           2))")
+                "(foo" :command #'lpy-nrepl-macroexpand)))
+    (should (equal lines '(("repl> (foo 1" . 0)
+                           ("           2)" . 11))))))
+
+(ert-deftest lpy-nrepl-test-log-input-source-column-is-display-width ()
+  ;; Defect: measuring where the form starts by characters, not display
+  ;; width, misplaces it after wide Hangul: "(foo" is at character 9 but
+  ;; column 11 here, and "2" belongs under "1" (column 6 + 5).
+  (let ((lines (lpy-nrepl-test--log-eval
+                (concat "(setv 한글 (foo 1\n"
+                        "                2))")
+                "(foo")))
+    (should (equal (mapcar #'cdr lines) '(0 11)))))
 
 ;;; Live tests against `lpy --nrepl' (LPY_TEST_NREPL_LPY)
 
