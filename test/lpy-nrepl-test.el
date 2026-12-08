@@ -609,6 +609,51 @@ buffer without a file; bind `lpy-file' to the first one's exact path."
         (should-not (cl-some (lambda (ov) (overlay-get ov 'lpy-nrepl))
                              (overlays-in (point-min) (point-max))))))))
 
+(ert-deftest lpy-nrepl-test-overlay-text-aligns-continuation-lines ()
+  ;; Defect: lines after the first of a multi-line result (a numpy repr)
+  ;; start at screen column 0 instead of under the result's first char.
+  (let ((tab-width 8))
+    ;; Result starts at column 10 + width of "  ; => " (7) = 17.
+    (should (equal (lpy-nrepl--overlay-text
+                    "array([[1, 2],\n       [3, 4]])" 10)
+                   (concat "  ; => array([[1, 2],\n"
+                           (make-string 17 ?\s) "       [3, 4]])")))
+    ;; Tabs in a continuation line are expanded from that line's own start
+    ;; (Hangul is two columns wide), since padding would move a raw tab's
+    ;; screen stop; an empty line gets no padding.
+    (should (equal (lpy-nrepl--overlay-text "a\n\tb\n\n가\tc" 3)
+                   (concat "  ; => a\n"
+                           (make-string 10 ?\s) "        b\n"
+                           "\n"
+                           (make-string 10 ?\s) "가      c")))
+    ;; A single-line result is untouched.
+    (should (equal (lpy-nrepl--overlay-text "3" 40) "  ; => 3"))))
+
+(ert-deftest lpy-nrepl-test-flash-overlay-aligns-under-display-column ()
+  ;; Defect: the padding is not measured in display columns, so on a line
+  ;; with an indent tab and wide Hangul the continuation is misaligned.
+  (with-temp-buffer
+    (setq tab-width 8)
+    (insert "(setv x 1)\n  \t(f \"가\")\n(g)")
+    (goto-char (point-min))
+    (forward-line 1)
+    (setq lpy-nrepl--eval-buffer (current-buffer)
+          lpy-nrepl--eval-point (point))
+    (cl-letf (((symbol-function 'run-at-time) #'ignore))
+      (lpy-nrepl--flash-overlay "array([[1, 2],\n       [3, 4]])"))
+    (let* ((ov (cl-find-if (lambda (ov) (overlay-get ov 'lpy-nrepl))
+                           (overlays-in (point-min) (point-max))))
+           (lines (split-string (overlay-get ov 'after-string) "\n")))
+      (should (= (overlay-start ov)
+                 (save-excursion (goto-char lpy-nrepl--eval-point)
+                                 (line-end-position))))
+      ;; "  \t" reaches column 8, `(f "가")' is 8 columns wide (가 is 2),
+      ;; and "  ; => " is 7: the result starts at display column 23.
+      (should (equal (cadr lines)
+                     (concat (make-string 23 ?\s) "       [3, 4]])")))
+      (should (eq (get-text-property 0 'face (cadr lines))
+                  'font-lock-comment-face)))))
+
 ;;; Merged completion (LSP + nREPL)
 
 (defvar lpy-nrepl-test--calls nil
