@@ -609,6 +609,104 @@ buffer without a file; bind `lpy-file' to the first one's exact path."
         (should-not (cl-some (lambda (ov) (overlay-get ov 'lpy-nrepl))
                              (overlays-in (point-min) (point-max))))))))
 
+(ert-deftest lpy-nrepl-test-overlay-text-aligns-continuation-lines ()
+  ;; Defect: lines after the first of a multi-line result (a numpy repr)
+  ;; start at screen column 0 instead of under the result's first char.
+  (let ((tab-width 8))
+    ;; Result starts at column 10 + width of "  ; => " (7) = 17.
+    (should (equal (lpy-nrepl--overlay-text
+                    "array([[1, 2],\n       [3, 4]])" 10)
+                   (concat "  ; => array([[1, 2],\n"
+                           (make-string 17 ?\s) "       [3, 4]])")))
+    ;; Tabs in a continuation line are expanded from that line's own start
+    ;; (Hangul is two columns wide), since padding would move a raw tab's
+    ;; screen stop; an empty line gets no padding.
+    (should (equal (lpy-nrepl--overlay-text "a\n\tb\n\n가\tc" 3)
+                   (concat "  ; => a\n"
+                           (make-string 10 ?\s) "        b\n"
+                           "\n"
+                           (make-string 10 ?\s) "가      c")))
+    ;; Lines that start with the same tab line up: the first line's tab is
+    ;; expanded from the result's start too, not from the screen column.
+    (should (equal (lpy-nrepl--overlay-text "\tx\n\ty" 3)
+                   (concat "  ; =>         x\n"
+                           (make-string 10 ?\s) "        y")))
+    ;; A single-line result keeps the prefix-then-result layout, however
+    ;; narrow the window (only its tabs, if any, are expanded).
+    (should (equal (lpy-nrepl--overlay-text "3" 40) "  ; => 3"))
+    (should (equal (lpy-nrepl--overlay-text "3" 40 10 4) "  ; => 3"))))
+
+(ert-deftest lpy-nrepl-test-overlay-text-tab-width-zero-displays-as-eight ()
+  ;; Defect: `tab-width' 0 (displayed as 8) signals arith-error.
+  (let ((tab-width 0))
+    (should (equal (lpy-nrepl--overlay-text "a\n\tb" 0)
+                   (concat "  ; => a\n" (make-string 7 ?\s) "        b")))))
+
+(ert-deftest lpy-nrepl-test-overlay-text-too-wide-goes-below ()
+  ;; Defect: padding past the window's edge hides (truncate-lines) or
+  ;; pushes down by a blank row (wrapping) every continuation line.
+  ;; Aligned, the result starts at 30 + 7 = 37 and its widest line
+  ;; "  2])" ends at 42.
+  (should (equal (lpy-nrepl--overlay-text "a([1,\n  2])" 30 42 4)
+                 (concat "  ; => a([1,\n" (make-string 37 ?\s) "  2])")))
+  (should (equal (lpy-nrepl--overlay-text "a([1,\n  2])" 30 41 4)
+                 "  ; =>\n    a([1,\n      2])")))
+
+(ert-deftest lpy-nrepl-test-flash-overlay-too-wide-goes-below ()
+  ;; Defect: the width of the narrowest window showing the buffer, or the
+  ;; eval line's indentation, is not passed on (a wider window, such as
+  ;; the selected one, is measured instead), so a long eval line pushes
+  ;; the result off screen in the narrow window.
+  (save-window-excursion
+    (with-temp-buffer
+      (let* ((wide (selected-window))
+             (narrow (split-window wide nil t)))
+        (set-window-buffer wide (current-buffer))
+        (set-window-buffer narrow (current-buffer))
+        ;; 4 + 60 columns, + 7 for the prefix, + 15 for the widest line
+        ;; fits the wide window's 200 columns but not the narrow one's 79.
+        ;; The widths are stubbed so the test does not depend on the frame.
+        (insert "    (f " (make-string 56 ?x) ")")
+        (setq lpy-nrepl--eval-buffer (current-buffer)
+              lpy-nrepl--eval-point (point-min))
+        (cl-letf (((symbol-function 'run-at-time) #'ignore)
+                  ((symbol-function 'window-max-chars-per-line)
+                   (lambda (&optional window _face)
+                     (if (eq window narrow) 79 200))))
+          (lpy-nrepl--flash-overlay "array([[1, 2],\n       [3, 4]])"))
+        (let ((ov (cl-find-if (lambda (ov) (overlay-get ov 'lpy-nrepl))
+                              (overlays-in (point-min) (point-max)))))
+          (should (equal (substring-no-properties
+                          (overlay-get ov 'after-string))
+                         (concat "  ; =>\n"
+                                 "    array([[1, 2],\n"
+                                 "           [3, 4]])"))))))))
+
+(ert-deftest lpy-nrepl-test-flash-overlay-aligns-under-display-column ()
+  ;; Defect: the padding is not measured in display columns, so on a line
+  ;; with an indent tab and wide Hangul the continuation is misaligned.
+  (with-temp-buffer
+    (setq tab-width 8)
+    (insert "(setv x 1)\n  \t(f \"가\")\n(g)")
+    (goto-char (point-min))
+    (forward-line 1)
+    (setq lpy-nrepl--eval-buffer (current-buffer)
+          lpy-nrepl--eval-point (point))
+    (cl-letf (((symbol-function 'run-at-time) #'ignore))
+      (lpy-nrepl--flash-overlay "array([[1, 2],\n       [3, 4]])"))
+    (let* ((ov (cl-find-if (lambda (ov) (overlay-get ov 'lpy-nrepl))
+                           (overlays-in (point-min) (point-max))))
+           (lines (split-string (overlay-get ov 'after-string) "\n")))
+      (should (= (overlay-start ov)
+                 (save-excursion (goto-char lpy-nrepl--eval-point)
+                                 (line-end-position))))
+      ;; "  \t" reaches column 8, `(f "가")' is 8 columns wide (가 is 2),
+      ;; and "  ; => " is 7: the result starts at display column 23.
+      (should (equal (cadr lines)
+                     (concat (make-string 23 ?\s) "       [3, 4]])")))
+      (should (eq (get-text-property 0 'face (cadr lines))
+                  'font-lock-comment-face)))))
+
 ;;; Merged completion (LSP + nREPL)
 
 (defvar lpy-nrepl-test--calls nil

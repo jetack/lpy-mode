@@ -779,10 +779,78 @@ Recovers from a hung server, or one too old to interrupt an eval."
 (defvar-local lpy-nrepl--eval-point nil
   "Point where the last eval was initiated.")
 
+(defconst lpy-nrepl--overlay-prefix "  ; => "
+  "Text shown between the eval line's end and the result in the overlay.")
+
+(defun lpy-nrepl--tab-width ()
+  "Return the tab width the display uses for the current buffer.
+Like the display engine, a `tab-width' outside 1..1000 counts as 8."
+  (if (and (integerp tab-width) (< 0 tab-width 1001)) tab-width 8))
+
+(defun lpy-nrepl--expand-tabs (line)
+  "Return LINE with each tab replaced by spaces to the next tab stop.
+Tab stops are every `lpy-nrepl--tab-width' display columns from LINE's
+own start."
+  (let ((width (lpy-nrepl--tab-width))
+        (col 0)
+        (parts nil))
+    (dolist (ch (string-to-list line))
+      (if (eq ch ?\t)
+          (let ((n (- width (% col width))))
+            (push (make-string n ?\s) parts)
+            (setq col (+ col n)))
+        (push (string ch) parts)
+        (setq col (+ col (char-width ch)))))
+    (apply #'concat (nreverse parts))))
+
+(defun lpy-nrepl--overlay-text (text column &optional width indent)
+  "Return the overlay string showing result TEXT after display COLUMN.
+The string is `lpy-nrepl--overlay-prefix' followed by TEXT.  Each
+non-empty line of TEXT after the first is indented to the column where
+the result starts on the first line (COLUMN plus the prefix's width), so a
+multi-line result keeps its own relative indentation as a block.
+
+WIDTH is the number of display columns a screen line holds, nil for
+unlimited.  When a multi-line TEXT aligned that way would not fit in it,
+the prefix ends the eval line and TEXT starts on the next line instead,
+every non-empty line indented by INDENT columns (default 0)."
+  ;; Every line's tabs are expanded from that line's own start: a tab in a
+  ;; display string advances to the next SCREEN tab stop, so the padding
+  ;; (or the first line's start column) would otherwise change its width
+  ;; and lines with the same indentation would not line up.
+  (let* ((lines (mapcar #'lpy-nrepl--expand-tabs (split-string text "\n")))
+         (start (+ column (string-width lpy-nrepl--overlay-prefix)))
+         (pad-lines (lambda (pad rest)
+                      (mapconcat (lambda (line)
+                                   (concat "\n"
+                                           (if (string-empty-p line)
+                                               line
+                                             (concat pad line))))
+                                 rest ""))))
+    ;; Padding past the window's right edge would hide (truncated lines)
+    ;; or push down by a blank row (wrapped lines) every continuation.
+    (if (or (null (cdr lines))
+            (null width)
+            (<= (+ start (apply #'max (mapcar #'string-width lines))) width))
+        (concat lpy-nrepl--overlay-prefix
+                (car lines)
+                (funcall pad-lines (make-string start ?\s) (cdr lines)))
+      (concat (string-trim-right lpy-nrepl--overlay-prefix)
+              (funcall pad-lines (make-string (or indent 0) ?\s) lines)))))
+
 (defun lpy-nrepl--flash-overlay (text &optional face)
   "Display TEXT as a temporary overlay at the eval site.
 Uses FACE for the overlay text (defaults to `font-lock-comment-face').
-The overlay disappears after `lpy-nrepl--overlay-duration' seconds."
+The overlay disappears after `lpy-nrepl--overlay-duration' seconds.
+A multi-line TEXT is aligned under its first line's start; the eval
+line's end is measured with `current-column', i.e. in display width
+\(tab stops, wide Hangul), because the padding must match what is on
+screen.  This is the opposite of `lpy-nrepl--position-fields', which
+sends the server a character offset.  When the aligned result would
+overflow the line of the narrowest visible window showing the buffer
+\(`window-max-chars-per-line', which leaves out line numbers), the result
+goes below the eval line at its indentation instead; the overlay shows in
+every such window, so it must fit the narrowest."
   (let ((buf lpy-nrepl--eval-buffer)
         (pt lpy-nrepl--eval-point))
     (when (and buf (buffer-live-p buf))
@@ -795,7 +863,15 @@ The overlay disappears after `lpy-nrepl--overlay-duration' seconds."
           (goto-char (or pt (point)))
           (let* ((ov-face (or face 'font-lock-comment-face))
                  (ov (make-overlay (line-end-position) (line-end-position) nil t t))
-                 (display-text (concat "  ; => " text)))
+                 (widths (mapcar #'window-max-chars-per-line
+                                 (get-buffer-window-list buf nil 'visible)))
+                 (indent (current-indentation))
+                 (display-text (lpy-nrepl--overlay-text
+                                text
+                                (progn (goto-char (line-end-position))
+                                       (current-column))
+                                (and widths (apply #'min widths))
+                                indent)))
             (set-text-properties 0 (length display-text)
                                  (list 'face ov-face 'cursor 0) display-text)
             (overlay-put ov 'after-string display-text)
