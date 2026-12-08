@@ -2466,7 +2466,7 @@ SEND-FN is called with the sent string."
   (lpy-nrepl-test--with-send-stub #'ignore
     (let ((a (lpy-nrepl--send '((op . "complete")) #'ignore)))
       (cl-letf (((symbol-function 'lpy-nrepl--log)
-                 (lambda (direction _text)
+                 (lambda (direction _text &rest _)
                    (when (equal direction "input") (error "Log broken")))))
         (should-error (lpy-nrepl--send '((op . "complete") (code . "x"))
                                        #'ignore))
@@ -2560,6 +2560,96 @@ fake processes; the server is current but already dead, as in its sentinel."
     (should (string-match-p "connection lost" log))
     (should (string-match-p (regexp-quote lpy-nrepl--reconnect-hint) log))
     (should-not (string-match-p "start a new one" log))))
+
+;;; Input entry alignment in the log
+
+(defun lpy-nrepl-test--rendered-column ()
+  "Return the screen column of the current line's first non-blank character.
+Read from the text properties the display engine uses: a `line-prefix'
+space, then a `display' space replacing the leading whitespace, else the
+whitespace's own width."
+  (let* ((bol (line-beginning-position))
+         (prefix (get-text-property bol 'line-prefix))
+         (ws-end (save-excursion (goto-char bol)
+                                 (skip-chars-forward " \t")
+                                 (point)))
+         (display (and (< bol ws-end) (get-text-property bol 'display))))
+    (when display
+      ;; One display spec replaces exactly the whitespace run.
+      (should-not (text-property-not-all bol ws-end 'display display))
+      (should-not (eq (get-text-property ws-end 'display) display)))
+    (+ (if prefix (plist-get (cdr prefix) :width) 0)
+       (if display
+           (plist-get (cdr display) :width)
+         (save-excursion (goto-char ws-end) (current-column))))))
+
+(defun lpy-nrepl-test--log-eval (source from &optional value)
+  "Eval SOURCE from the first FROM in it to its end, then log VALUE if any.
+Return the log's lines as (TEXT . COLUMN): TEXT without properties and the
+screen column its first non-blank character renders at."
+  (lpy-nrepl-test--with-send-stub #'ignore
+    (with-temp-buffer
+      (insert source)
+      (goto-char (point-min))
+      (search-forward from)
+      (let ((start (match-beginning 0)))
+        (lpy-nrepl--eval-code (buffer-substring-no-properties start (point-max))
+                              start)))
+    (when value
+      (lpy-nrepl--log "value" value))
+    (with-current-buffer lpy-nrepl--repl-buffer-name
+      (goto-char (point-min))
+      (let (lines)
+        (while (not (eobp))
+          (push (cons (buffer-substring-no-properties (point) (line-end-position))
+                      (lpy-nrepl-test--rendered-column))
+                lines)
+          (forward-line 1))
+        (nreverse lines)))))
+
+(ert-deftest lpy-nrepl-test-log-input-keeps-form-shape ()
+  ;; Defect: continuation lines of a multi-line input were shown at their
+  ;; source column, without the prompt's width, so the form lost its shape.
+  ;; The shift must be display only (copying the log gives the code sent),
+  ;; and must not reach the multi-line value logged after it.
+  (let* ((source (concat "(class Grid []\n"
+                         "  (def __repr__ [self]\n"
+                         "    (return (.join \"\\n\" [\"a\"\n"
+                         "                        \"b\"]))))"))
+         (lines (lpy-nrepl-test--log-eval source "(class"
+                                          "array([[0, 1],\n       [2, 3]])")))
+    (should (equal (mapcar #'cdr lines) '(0 8 10 30 0 7)))
+    (should (equal (mapconcat #'car (seq-take lines 4) "\n")
+                   (concat "repl> " source)))
+    (should (equal (mapcar #'car (seq-drop lines 4))
+                   '("array([[0, 1]," "       [2, 3]])")))))
+
+(ert-deftest lpy-nrepl-test-log-input-nested-sexp-shifts-left ()
+  ;; A sexp evaluated from column 10, right of the prompt's end: its
+  ;; continuation line moves left, under the first line's "1".
+  (let ((lines (lpy-nrepl-test--log-eval
+                (concat "(defn f []\n"
+                        "  (setv x (foo 1\n"
+                        "               2)))")
+                "(foo")))
+    (should (equal lines '(("repl> (foo 1" . 0)
+                           ("               2)))" . 11))))))
+
+(ert-deftest lpy-nrepl-test-log-input-tab-indentation ()
+  ;; A tab-indented continuation line counts the tab's display width.
+  (let* ((tab-width 8)
+         (lines (lpy-nrepl-test--log-eval "(do\n\t(foo))" "(do")))
+    (should (equal lines '(("repl> (do" . 0) ("\t(foo))" . 14))))))
+
+(ert-deftest lpy-nrepl-test-log-input-source-column-is-display-width ()
+  ;; Defect: measuring where the form starts by characters, not display
+  ;; width, misplaces it after wide Hangul: "(foo" is at character 9 but
+  ;; column 11 here, and "2" belongs under "1" (column 6 + 5).
+  (let ((lines (lpy-nrepl-test--log-eval
+                (concat "(setv 한글 (foo 1\n"
+                        "                2))")
+                "(foo")))
+    (should (equal (mapcar #'cdr lines) '(0 11)))))
 
 ;;; Live tests against `lpy --nrepl' (LPY_TEST_NREPL_LPY)
 
