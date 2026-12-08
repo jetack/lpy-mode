@@ -283,45 +283,68 @@ column 0 and the log buffer's tab width."
   ;; which counts from the source line's start, not from CODE's first
   ;; character.  Every continuation line is shifted by (prompt width -
   ;; source column), negative for a nested sexp further right than the
-  ;; prompt, so the form keeps its shape.  The shift is display only (a
-  ;; `display' space over the leading whitespace, or a `line-prefix' when
-  ;; there is none): the buffer text stays exactly the code sent, so text
-  ;; copied from the log is the original.  The source column is a display
-  ;; column (tab stops, wide Hangul), and indentation tabs are measured
-  ;; with the SOURCE buffer's tab width: both are compared with the
-  ;; indentation as the user saw it there.
-  (let ((prompt-width (string-width lpy-nrepl--input-prompt))
-        (source-column (or (car source) 0))
-        (source-tab-width (or (cdr source) (lpy-nrepl--tab-width)))
-        (start (point)))
+  ;; prompt, so the form keeps its shape: a `display' space over the
+  ;; leading whitespace, or a `line-prefix' when there is none.  Every
+  ;; other tab gets the width it had at its source column, as a tab in
+  ;; the log would stop at the log's tab stops from its shifted column and
+  ;; break the alignment with the lines around it.  Columns are display
+  ;; columns (wide Hangul) and tabs use the SOURCE buffer's tab width:
+  ;; all of it is compared with the layout the user saw there.
+  ;;
+  ;; The layout is display only, and on overlays, never text properties:
+  ;; the text stays exactly the code sent, and text copied from the log
+  ;; and yanked into a source buffer carries no `display'/`line-prefix'
+  ;; (neither is in `yank-excluded-properties').  The overlays evaporate
+  ;; when `lpy-nrepl--trim-buffer' deletes their text.
+  (let* ((prompt-width (string-width lpy-nrepl--input-prompt))
+         (source-column (or (car source) 0))
+         (source-tab-width (or (cdr source) (lpy-nrepl--tab-width)))
+         (shift (- prompt-width source-column))
+         (start (point))
+         (layout (lambda (beg end prop value)
+                   (let ((ov (make-overlay beg end)))
+                     (overlay-put ov 'evaporate t)
+                     (overlay-put ov prop value)))))
     (insert (propertize lpy-nrepl--input-prompt
                         'face 'font-lock-keyword-face 'read-only t)
             (propertize (concat code "\n")
                         'face 'font-lock-string-face 'read-only t))
-    (let ((end (point)))
+    (let ((end (point))
+          (first t)
+          (col source-column))          ; Source column of point.
       ;; Soft-wrapped input (`word-wrap') continues under the prompt.
-      (put-text-property start end 'wrap-prefix `(space :width ,prompt-width))
+      (funcall layout start end 'wrap-prefix `(space :width ,prompt-width))
       (save-excursion
-        (goto-char start)
-        (forward-line 1)
+        (goto-char (+ start (length lpy-nrepl--input-prompt)))
         (while (< (point) end)
-          (let* ((bol (point))
-                 (ws-end (progn (skip-chars-forward " \t" (line-end-position))
-                                (point)))
-                 ;; Tabs expanded from the line's start: the display space
-                 ;; replaces them, so their width is ours to compute.
-                 (width (let ((tab-width source-tab-width))
-                          (string-width
-                           (lpy-nrepl--expand-tabs
-                            (buffer-substring-no-properties bol ws-end)))))
-                 (target (max 0 (+ width prompt-width (- source-column)))))
-            (cond
-             ((< bol ws-end)
-              (put-text-property bol ws-end 'display `(space :width ,target)))
-             ((and (> target 0) (not (eolp)))
-              (put-text-property bol (line-end-position)
-                                 'line-prefix `(space :width ,target)))))
-          (forward-line 1))))))
+          (let ((eol (line-end-position)))
+            (unless first
+              (let ((bol (point)))
+                (skip-chars-forward " \t" eol)
+                (setq col (let ((tab-width source-tab-width))
+                            (string-width
+                             (lpy-nrepl--expand-tabs
+                              (buffer-substring-no-properties bol (point))))))
+                (let ((target (max 0 (+ col shift))))
+                  (cond
+                   ((< bol (point))
+                    (funcall layout bol (point) 'display `(space :width ,target)))
+                   ((and (> target 0) (< bol eol))
+                    (funcall layout bol eol
+                             'line-prefix `(space :width ,target)))))))
+            (while (< (point) eol)
+              (let ((from (point)))
+                (skip-chars-forward "^\t" eol)
+                (setq col (+ col (string-width
+                                  (buffer-substring-no-properties from (point)))))
+                (when (< (point) eol)
+                  (let ((width (- source-tab-width (% col source-tab-width))))
+                    (funcall layout (point) (1+ (point))
+                             'display `(space :width ,width))
+                    (setq col (+ col width))
+                    (forward-char 1)))))
+            (forward-line 1)
+            (setq first nil)))))))
 
 (defun lpy-nrepl--log (direction text &optional source)
   "Append TEXT to the nREPL REPL buffer in CIDER-like format.
@@ -1051,14 +1074,19 @@ The fields are `file' (when the buffer visits one), 1-based `line' and
               `((line . ,(line-number-at-pos pos t))
                 (column . ,(1+ (- pos (line-beginning-position)))))))))
 
+(defun lpy-nrepl--code-start (code start)
+  "Return the position of CODE's first character after `string-trim'.
+CODE is buffer text beginning at position START; what is sent of it is
+trimmed, so this is where the code sent begins."
+  (+ start (- (length code) (length (string-trim-left code)))))
+
 (defun lpy-nrepl--eval-code (code start)
   "Send CODE, which begins at buffer position START, for evaluation.
 Saves current buffer and point for the overlay.  CODE is trimmed, and the
 position sent is that of its first character after the trim."
   (setq lpy-nrepl--eval-buffer (current-buffer))
   (setq lpy-nrepl--eval-point (point))
-  (let* ((leading (- (length code) (length (string-trim-left code))))
-         (pos (+ start leading)))
+  (let ((pos (lpy-nrepl--code-start code start)))
     (lpy-nrepl--send
      `((op . ,lpy-nrepl--op-eval) (code . ,(string-trim code))
        ,@(lpy-nrepl--position-fields pos))
@@ -1170,12 +1198,14 @@ streaming and interrupt support; otherwise use `lpy-nrepl-restart'."
 The expansion is displayed in a `*lpy-macroexpand*' buffer and is
 resolved in the buffer file's scope (the session scope without a file)."
   (interactive)
-  (-when-let (code (or (lpy--current-form-string)
-                       (lpy--last-sexp-string)))
-    (lpy-nrepl--send
-     `((op . ,lpy-nrepl--op-macroexpand) (code . ,(string-trim code))
-       ,@(lpy-nrepl--file-fields))
-     #'lpy-nrepl--display-macroexpand-result)))
+  (-when-let ((start . end) (or (lpy--current-form-bounds)
+                                (lpy--last-sexp-bounds)))
+    (let ((code (buffer-substring-no-properties start end)))
+      (lpy-nrepl--send
+       `((op . ,lpy-nrepl--op-macroexpand) (code . ,(string-trim code))
+         ,@(lpy-nrepl--file-fields))
+       #'lpy-nrepl--display-macroexpand-result
+       (lpy-nrepl--source-layout (lpy-nrepl--code-start code start))))))
 
 (defun lpy-nrepl--display-macroexpand-result (response)
   "Display a macroexpand RESPONSE in a popup buffer."
