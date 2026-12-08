@@ -626,8 +626,50 @@ buffer without a file; bind `lpy-file' to the first one's exact path."
                            (make-string 10 ?\s) "        b\n"
                            "\n"
                            (make-string 10 ?\s) "가      c")))
-    ;; A single-line result is untouched.
-    (should (equal (lpy-nrepl--overlay-text "3" 40) "  ; => 3"))))
+    ;; Lines that start with the same tab line up: the first line's tab is
+    ;; expanded from the result's start too, not from the screen column.
+    (should (equal (lpy-nrepl--overlay-text "\tx\n\ty" 3)
+                   (concat "  ; =>         x\n"
+                           (make-string 10 ?\s) "        y")))
+    ;; A single-line result is untouched, however narrow the window.
+    (should (equal (lpy-nrepl--overlay-text "3" 40) "  ; => 3"))
+    (should (equal (lpy-nrepl--overlay-text "3" 40 10 4) "  ; => 3"))))
+
+(ert-deftest lpy-nrepl-test-overlay-text-tab-width-zero-displays-as-eight ()
+  ;; Defect: `tab-width' 0 (displayed as 8) signals arith-error.
+  (let ((tab-width 0))
+    (should (equal (lpy-nrepl--overlay-text "a\n\tb" 0)
+                   (concat "  ; => a\n" (make-string 7 ?\s) "        b")))))
+
+(ert-deftest lpy-nrepl-test-overlay-text-too-wide-goes-below ()
+  ;; Defect: padding past the window's edge hides (truncate-lines) or
+  ;; pushes down by a blank row (wrapping) every continuation line.
+  ;; Aligned, the result starts at 30 + 7 = 37 and its widest line
+  ;; "  2])" ends at 42.
+  (should (equal (lpy-nrepl--overlay-text "a([1,\n  2])" 30 42 4)
+                 (concat "  ; => a([1,\n" (make-string 37 ?\s) "  2])")))
+  (should (equal (lpy-nrepl--overlay-text "a([1,\n  2])" 30 41 4)
+                 "  ; =>\n    a([1,\n      2])")))
+
+(ert-deftest lpy-nrepl-test-flash-overlay-too-wide-goes-below ()
+  ;; Defect: the window's width or the eval line's indentation is not
+  ;; passed on, so a long eval line pushes the result off screen.
+  (save-window-excursion
+    (with-temp-buffer
+      (set-window-buffer (selected-window) (current-buffer))
+      ;; 4 + 60 columns, + 7 for the prefix, + 15 for the widest line
+      ;; exceeds the 79 columns a batch Emacs's 80-column window holds.
+      (insert "    (f " (make-string 56 ?x) ")")
+      (setq lpy-nrepl--eval-buffer (current-buffer)
+            lpy-nrepl--eval-point (point-min))
+      (cl-letf (((symbol-function 'run-at-time) #'ignore))
+        (lpy-nrepl--flash-overlay "array([[1, 2],\n       [3, 4]])"))
+      (let ((ov (cl-find-if (lambda (ov) (overlay-get ov 'lpy-nrepl))
+                            (overlays-in (point-min) (point-max)))))
+        (should (equal (substring-no-properties (overlay-get ov 'after-string))
+                       (concat "  ; =>\n"
+                               "    array([[1, 2],\n"
+                               "           [3, 4]])")))))))
 
 (ert-deftest lpy-nrepl-test-flash-overlay-aligns-under-display-column ()
   ;; Defect: the padding is not measured in display columns, so on a line
