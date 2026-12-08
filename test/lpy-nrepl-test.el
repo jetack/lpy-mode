@@ -2583,12 +2583,15 @@ whitespace's own width."
            (plist-get (cdr display) :width)
          (save-excursion (goto-char ws-end) (current-column))))))
 
-(defun lpy-nrepl-test--log-eval (source from &optional value)
+(defun lpy-nrepl-test--log-eval (source from &optional value source-tab-width)
   "Eval SOURCE from the first FROM in it to its end, then log VALUE if any.
+SOURCE-TAB-WIDTH, if non-nil, is the source buffer's own `tab-width'.
 Return the log's lines as (TEXT . COLUMN): TEXT without properties and the
 screen column its first non-blank character renders at."
   (lpy-nrepl-test--with-send-stub #'ignore
     (with-temp-buffer
+      (when source-tab-width
+        (setq-local tab-width source-tab-width))
       (insert source)
       (goto-char (point-min))
       (search-forward from)
@@ -2635,11 +2638,13 @@ screen column its first non-blank character renders at."
     (should (equal lines '(("repl> (foo 1" . 0)
                            ("               2)))" . 11))))))
 
-(ert-deftest lpy-nrepl-test-log-input-tab-indentation ()
-  ;; A tab-indented continuation line counts the tab's display width.
+(ert-deftest lpy-nrepl-test-log-input-tabs-use-source-tab-width ()
+  ;; Defect: tabs measured with the log's tab width (8), not the source
+  ;; buffer's (4) the user saw the form in.  There "(do" is at column 4
+  ;; and "(foo" at 8, four columns right of it, so 6 + 4 in the log.
   (let* ((tab-width 8)
-         (lines (lpy-nrepl-test--log-eval "(do\n\t(foo))" "(do")))
-    (should (equal lines '(("repl> (do" . 0) ("\t(foo))" . 14))))))
+         (lines (lpy-nrepl-test--log-eval "\t(do\n\t\t(foo))" "(do" nil 4)))
+    (should (equal lines '(("repl> (do" . 0) ("\t\t(foo))" . 10))))))
 
 (ert-deftest lpy-nrepl-test-log-input-source-column-is-display-width ()
   ;; Defect: measuring where the form starts by characters, not display
