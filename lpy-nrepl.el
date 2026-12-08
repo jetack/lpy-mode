@@ -273,6 +273,19 @@ as it looked here."
       (goto-char pos)
       (cons (current-column) (lpy-nrepl--tab-width)))))
 
+(defun lpy-nrepl--lines-in-string (code)
+  "Return, for each line of CODE after the first, whether it starts in a string.
+CODE is parsed on its own, as Lpy code (bracket strings included)."
+  (with-temp-buffer
+    (set-syntax-table lpy-mode-syntax-table)
+    (setq-local syntax-propertize-function #'lpy-syntax-propertize-function)
+    (insert code)
+    (goto-char (point-min))
+    (let (flags)
+      (while (zerop (forward-line 1))
+        (push (and (lpy--in-string? (syntax-ppss)) t) flags))
+      (nreverse flags))))
+
 (defun lpy-nrepl--insert-input (code source)
   "Insert CODE at point as an input entry, after `lpy-nrepl--input-prompt'.
 SOURCE is the layout of the buffer CODE was sent from, as returned by
@@ -293,7 +306,9 @@ column 0 and the log buffer's tab width."
   ;; shift stops at the least indented continuation line, which then
   ;; starts at the log's left edge: past it, lines would be clamped one
   ;; by one and lose their relative shape (only their alignment with the
-  ;; first line is given up).
+  ;; first line is given up).  Lines starting inside a string literal do
+  ;; not count, as their indentation is the string's content, often flush
+  ;; left; such a line is clamped at the edge on its own instead.
   ;;
   ;; The layout is display only, and on overlays, never text properties:
   ;; the text stays exactly the code sent, and text copied from the log
@@ -313,7 +328,8 @@ column 0 and the log buffer's tab width."
                            (string-width (lpy-nrepl--expand-tabs whitespace)))))
          (min-indent
           (cl-loop for line in (cdr (split-string code "\n"))
-                   unless (string-blank-p line)
+                   for in-string in (lpy-nrepl--lines-in-string code)
+                   unless (or in-string (string-blank-p line))
                    minimize (funcall indent-width
                                      (progn (string-match "\\`[ \t]*" line)
                                             (match-string 0 line)))))
@@ -342,7 +358,8 @@ column 0 and the log buffer's tab width."
                 (skip-chars-forward " \t" eol)
                 (setq col (funcall indent-width
                                    (buffer-substring-no-properties bol (point))))
-                ;; Only a blank line can be less indented than the shift.
+                ;; Only a blank line or one in a string can be less
+                ;; indented than the shift.
                 (let ((target (max 0 (+ col shift))))
                   (cond
                    ((< bol (point))

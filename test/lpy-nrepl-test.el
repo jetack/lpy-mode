@@ -2564,7 +2564,10 @@ fake processes; the server is current but already dead, as in its sentinel."
 (defun lpy-nrepl-test--space-width (spec)
   "Return the width in columns of SPEC, a `(space :width (N . width))'.
 Only the face-relative unit is accepted: a bare number counts the
-frame's default font width and misaligns a text-scaled log."
+frame's default font width and misaligns a text-scaled log.  This
+deliberately pins the (N . width) form, since batch Emacs cannot measure
+pixels; another form that also scales with the face would need this
+helper updated."
   (let ((width (plist-get (cdr spec) :width)))
     (should (eq (car spec) 'space))
     (should (and (consp width) (numberp (car width)) (eq (cdr width) 'width)))
@@ -2674,6 +2677,17 @@ TOKEN)."
   (let ((lines (lpy-nrepl-test--log-eval
                 "(defn f [x] (when x\n  (a)\n    (b)))" "(when")))
     (should (equal (mapcar #'cdr lines) '(0 0 2)))))
+
+(ert-deftest lpy-nrepl-test-log-input-string-lines-do-not-limit-shift ()
+  ;; Defect: a flush-left line inside a multi-line string limited the
+  ;; left shift to 0, so "x" stayed at its source column 21 instead of
+  ;; under the string's start (6 + 9).  A bracket string is a string too.
+  (dolist (str '("\"a\nb {}\"" "#[[a\nb {}]]"))
+    (let ((lines (lpy-nrepl-test--log-eval
+                  (concat "(defn f []\n  (setv msg (.format " str "\n"
+                          "                     x)))")
+                  "(.format")))
+      (should (equal (mapcar #'cdr lines) '(0 0 15))))))
 
 (ert-deftest lpy-nrepl-test-log-input-tabs-use-source-tab-width ()
   ;; Defect: tabs measured with the log's tab width (8), not the source
