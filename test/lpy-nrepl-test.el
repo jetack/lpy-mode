@@ -631,7 +631,8 @@ buffer without a file; bind `lpy-file' to the first one's exact path."
     (should (equal (lpy-nrepl--overlay-text "\tx\n\ty" 3)
                    (concat "  ; =>         x\n"
                            (make-string 10 ?\s) "        y")))
-    ;; A single-line result is untouched, however narrow the window.
+    ;; A single-line result keeps the prefix-then-result layout, however
+    ;; narrow the window (only its tabs, if any, are expanded).
     (should (equal (lpy-nrepl--overlay-text "3" 40) "  ; => 3"))
     (should (equal (lpy-nrepl--overlay-text "3" 40 10 4) "  ; => 3"))))
 
@@ -652,24 +653,34 @@ buffer without a file; bind `lpy-file' to the first one's exact path."
                  "  ; =>\n    a([1,\n      2])")))
 
 (ert-deftest lpy-nrepl-test-flash-overlay-too-wide-goes-below ()
-  ;; Defect: the window's width or the eval line's indentation is not
-  ;; passed on, so a long eval line pushes the result off screen.
+  ;; Defect: the width of the narrowest window showing the buffer, or the
+  ;; eval line's indentation, is not passed on (a wider window, such as
+  ;; the selected one, is measured instead), so a long eval line pushes
+  ;; the result off screen in the narrow window.
   (save-window-excursion
     (with-temp-buffer
-      (set-window-buffer (selected-window) (current-buffer))
-      ;; 4 + 60 columns, + 7 for the prefix, + 15 for the widest line
-      ;; exceeds the 79 columns a batch Emacs's 80-column window holds.
-      (insert "    (f " (make-string 56 ?x) ")")
-      (setq lpy-nrepl--eval-buffer (current-buffer)
-            lpy-nrepl--eval-point (point-min))
-      (cl-letf (((symbol-function 'run-at-time) #'ignore))
-        (lpy-nrepl--flash-overlay "array([[1, 2],\n       [3, 4]])"))
-      (let ((ov (cl-find-if (lambda (ov) (overlay-get ov 'lpy-nrepl))
-                            (overlays-in (point-min) (point-max)))))
-        (should (equal (substring-no-properties (overlay-get ov 'after-string))
-                       (concat "  ; =>\n"
-                               "    array([[1, 2],\n"
-                               "           [3, 4]])")))))))
+      (let* ((wide (selected-window))
+             (narrow (split-window wide nil t)))
+        (set-window-buffer wide (current-buffer))
+        (set-window-buffer narrow (current-buffer))
+        ;; 4 + 60 columns, + 7 for the prefix, + 15 for the widest line
+        ;; fits the wide window's 200 columns but not the narrow one's 79.
+        ;; The widths are stubbed so the test does not depend on the frame.
+        (insert "    (f " (make-string 56 ?x) ")")
+        (setq lpy-nrepl--eval-buffer (current-buffer)
+              lpy-nrepl--eval-point (point-min))
+        (cl-letf (((symbol-function 'run-at-time) #'ignore)
+                  ((symbol-function 'window-max-chars-per-line)
+                   (lambda (&optional window _face)
+                     (if (eq window narrow) 79 200))))
+          (lpy-nrepl--flash-overlay "array([[1, 2],\n       [3, 4]])"))
+        (let ((ov (cl-find-if (lambda (ov) (overlay-get ov 'lpy-nrepl))
+                              (overlays-in (point-min) (point-max)))))
+          (should (equal (substring-no-properties
+                          (overlay-get ov 'after-string))
+                         (concat "  ; =>\n"
+                                 "    array([[1, 2],\n"
+                                 "           [3, 4]])"))))))))
 
 (ert-deftest lpy-nrepl-test-flash-overlay-aligns-under-display-column ()
   ;; Defect: the padding is not measured in display columns, so on a line

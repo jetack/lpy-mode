@@ -846,10 +846,11 @@ A multi-line TEXT is aligned under its first line's start; the eval
 line's end is measured with `current-column', i.e. in display width
 \(tab stops, wide Hangul), because the padding must match what is on
 screen.  This is the opposite of `lpy-nrepl--position-fields', which
-sends the server a character offset.  When a window shows the buffer and
-the aligned result would overflow its line (`window-max-chars-per-line',
-which leaves out line numbers), the result goes below the eval line at
-its indentation instead."
+sends the server a character offset.  When the aligned result would
+overflow the line of the narrowest visible window showing the buffer
+\(`window-max-chars-per-line', which leaves out line numbers), the result
+goes below the eval line at its indentation instead; the overlay shows in
+every such window, so it must fit the narrowest."
   (let ((buf lpy-nrepl--eval-buffer)
         (pt lpy-nrepl--eval-point))
     (when (and buf (buffer-live-p buf))
@@ -862,13 +863,14 @@ its indentation instead."
           (goto-char (or pt (point)))
           (let* ((ov-face (or face 'font-lock-comment-face))
                  (ov (make-overlay (line-end-position) (line-end-position) nil t t))
-                 (win (get-buffer-window buf t))
+                 (widths (mapcar #'window-max-chars-per-line
+                                 (get-buffer-window-list buf nil 'visible)))
                  (indent (current-indentation))
                  (display-text (lpy-nrepl--overlay-text
                                 text
                                 (progn (goto-char (line-end-position))
                                        (current-column))
-                                (and win (window-max-chars-per-line win))
+                                (and widths (apply #'min widths))
                                 indent)))
             (set-text-properties 0 (length display-text)
                                  (list 'face ov-face 'cursor 0) display-text)
