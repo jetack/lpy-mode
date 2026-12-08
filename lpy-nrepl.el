@@ -899,12 +899,11 @@ every such window, so it must fit the narrowest."
       (message "%s" (propertize (car (last (split-string error-msg "\n")))
                                 'face 'error)))
      (t
-      (let ((display (or value "nil")))
-        (when (and stdout (not (string-empty-p stdout)))
-          (setq display (concat (string-trim-right stdout) "\n" display)))
-        (lpy-nrepl--log "value" (or value "nil"))
-        (lpy-nrepl--flash-overlay (or value "nil"))
-        (message "%s" (or value "nil")))))))
+      ;; Overlay and echo area carry the value only, as in CIDER; output
+      ;; belongs to the REPL log.
+      (lpy-nrepl--log "value" (or value "nil"))
+      (lpy-nrepl--flash-overlay (or value "nil"))
+      (message "%s" (or value "nil"))))))
 
 ;;; Eval Commands
 
