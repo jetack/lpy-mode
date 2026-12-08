@@ -2561,6 +2561,15 @@ fake processes; the server is current but already dead, as in its sentinel."
 
 ;;; Input entry alignment in the log
 
+(defun lpy-nrepl-test--space-width (spec)
+  "Return the width in columns of SPEC, a `(space :width (N . width))'.
+Only the face-relative unit is accepted: a bare number counts the
+frame's default font width and misaligns a text-scaled log."
+  (let ((width (plist-get (cdr spec) :width)))
+    (should (eq (car spec) 'space))
+    (should (and (consp width) (numberp (car width)) (eq (cdr width) 'width)))
+    (car width)))
+
 (defun lpy-nrepl-test--rendered-column (&optional token)
   "Return the screen column the current line's first non-blank renders at.
 With TOKEN, the column of TOKEN's first occurrence on the line instead.
@@ -2577,7 +2586,7 @@ their `char-width'."
                      (skip-chars-forward " \t" (line-end-position))
                      (point))))
          (prefix (get-char-property bol 'line-prefix))
-         (col (if prefix (plist-get (cdr prefix) :width) 0))
+         (col (if prefix (lpy-nrepl-test--space-width prefix) 0))
          (pos bol))
     (while (< pos target)
       (let ((display (get-char-property pos 'display)))
@@ -2585,7 +2594,7 @@ their `char-width'."
             (let ((run-end (next-single-char-property-change pos 'display)))
               ;; A display space never covers the character measured.
               (should (<= run-end target))
-              (setq col (+ col (plist-get (cdr display) :width))
+              (setq col (+ col (lpy-nrepl-test--space-width display))
                     pos run-end))
           (setq col (if (eq (char-after pos) ?\t)
                         (* (1+ (/ col tab-width)) tab-width)
@@ -2657,6 +2666,14 @@ TOKEN)."
                 "(foo")))
     (should (equal lines '(("repl> (foo 1" . 0)
                            ("               2)))" . 11))))))
+
+(ert-deftest lpy-nrepl-test-log-input-left-shift-keeps-relative-shape ()
+  ;; Defect: a sexp from column 12 shifts its lines 6 left, past both
+  ;; continuation lines (indented 2 and 4); clamping each at 0 stacks
+  ;; them in one column.  The shift stops at the least indented one.
+  (let ((lines (lpy-nrepl-test--log-eval
+                "(defn f [x] (when x\n  (a)\n    (b)))" "(when")))
+    (should (equal (mapcar #'cdr lines) '(0 0 2)))))
 
 (ert-deftest lpy-nrepl-test-log-input-tabs-use-source-tab-width ()
   ;; Defect: tabs measured with the log's tab width (8), not the source

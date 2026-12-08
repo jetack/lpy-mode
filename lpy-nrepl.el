@@ -289,18 +289,37 @@ column 0 and the log buffer's tab width."
   ;; the log would stop at the log's tab stops from its shifted column and
   ;; break the alignment with the lines around it.  Columns are display
   ;; columns (wide Hangul) and tabs use the SOURCE buffer's tab width:
-  ;; all of it is compared with the layout the user saw there.
+  ;; all of it is compared with the layout the user saw there.  A left
+  ;; shift stops at the least indented continuation line, which then
+  ;; starts at the log's left edge: past it, lines would be clamped one
+  ;; by one and lose their relative shape (only their alignment with the
+  ;; first line is given up).
   ;;
   ;; The layout is display only, and on overlays, never text properties:
   ;; the text stays exactly the code sent, and text copied from the log
   ;; and yanked into a source buffer carries no `display'/`line-prefix'
   ;; (neither is in `yank-excluded-properties').  The overlays evaporate
   ;; when `lpy-nrepl--trim-buffer' deletes their text.
+  ;;
+  ;; Widths are in the `width' unit, the current face's character width
+  ;; (Info node `(elisp) Pixel Specification'): a bare number counts the
+  ;; frame's default font width, so a `text-scale-adjust'ed log would
+  ;; misalign the shifted lines and tabs.
   (let* ((prompt-width (string-width lpy-nrepl--input-prompt))
          (source-column (or (car source) 0))
          (source-tab-width (or (cdr source) (lpy-nrepl--tab-width)))
-         (shift (- prompt-width source-column))
+         (indent-width (lambda (whitespace)
+                         (let ((tab-width source-tab-width))
+                           (string-width (lpy-nrepl--expand-tabs whitespace)))))
+         (min-indent
+          (cl-loop for line in (cdr (split-string code "\n"))
+                   unless (string-blank-p line)
+                   minimize (funcall indent-width
+                                     (progn (string-match "\\`[ \t]*" line)
+                                            (match-string 0 line)))))
+         (shift (max (- prompt-width source-column) (- (or min-indent 0))))
          (start (point))
+         (space (lambda (width) `(space :width (,width . width))))
          (layout (lambda (beg end prop value)
                    (let ((ov (make-overlay beg end)))
                      (overlay-put ov 'evaporate t)
@@ -313,7 +332,7 @@ column 0 and the log buffer's tab width."
           (first t)
           (col source-column))          ; Source column of point.
       ;; Soft-wrapped input (`word-wrap') continues under the prompt.
-      (funcall layout start end 'wrap-prefix `(space :width ,prompt-width))
+      (funcall layout start end 'wrap-prefix (funcall space prompt-width))
       (save-excursion
         (goto-char (+ start (length lpy-nrepl--input-prompt)))
         (while (< (point) end)
@@ -321,17 +340,16 @@ column 0 and the log buffer's tab width."
             (unless first
               (let ((bol (point)))
                 (skip-chars-forward " \t" eol)
-                (setq col (let ((tab-width source-tab-width))
-                            (string-width
-                             (lpy-nrepl--expand-tabs
-                              (buffer-substring-no-properties bol (point))))))
+                (setq col (funcall indent-width
+                                   (buffer-substring-no-properties bol (point))))
+                ;; Only a blank line can be less indented than the shift.
                 (let ((target (max 0 (+ col shift))))
                   (cond
                    ((< bol (point))
-                    (funcall layout bol (point) 'display `(space :width ,target)))
+                    (funcall layout bol (point) 'display (funcall space target)))
                    ((and (> target 0) (< bol eol))
                     (funcall layout bol eol
-                             'line-prefix `(space :width ,target)))))))
+                             'line-prefix (funcall space target)))))))
             (while (< (point) eol)
               (let ((from (point)))
                 (skip-chars-forward "^\t" eol)
@@ -340,7 +358,7 @@ column 0 and the log buffer's tab width."
                 (when (< (point) eol)
                   (let ((width (- source-tab-width (% col source-tab-width))))
                     (funcall layout (point) (1+ (point))
-                             'display `(space :width ,width))
+                             'display (funcall space width))
                     (setq col (+ col width))
                     (forward-char 1)))))
             (forward-line 1)
